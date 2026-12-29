@@ -6,9 +6,12 @@ using Microsoft.Extensions.Logging;
 
 namespace PGG.Diagnostics.AspNetCore.Logging;
 
-/// <summary>Convenience structured logging extensions with <see cref="ILogger.IsEnabled"/> guards.</summary>
+/// <summary>Convenience structured logging extensions with <see cref="ILogger.IsEnabled"/> guards and control-character sanitization.</summary>
 public static partial class LoggerPrettyExtensions
 {
+    private const int MaxTitleLength = 256;
+    private const int MaxJsonLength = 64 * 1024;
+
     private static readonly JsonSerializerOptions PrettyOptions = new()
     {
         WriteIndented = true,
@@ -17,12 +20,14 @@ public static partial class LoggerPrettyExtensions
 
     /// <summary>
     /// Serializes <paramref name="value"/> using source-generated <paramref name="jsonTypeInfo"/> (AOT/trim-safe)
-    /// and logs it only when <paramref name="level"/> is enabled.
+    /// and logs it only when <paramref name="level"/> is enabled. Formatting (indentation, null handling) is controlled by
+    /// <paramref name="jsonTypeInfo"/> (for example via <see cref="JsonSourceGenerationOptionsAttribute"/>).
+    /// Do not pass unredacted secrets or sensitive PII.
     /// </summary>
     /// <typeparam name="T">Payload type.</typeparam>
     /// <param name="logger">Target logger.</param>
     /// <param name="level">Log level.</param>
-    /// <param name="title">Short descriptive heading (control characters stripped before logging).</param>
+    /// <param name="title">Short descriptive heading (sanitized and capped at 256 characters).</param>
     /// <param name="value">Object to serialize.</param>
     /// <param name="jsonTypeInfo">Source-generated JSON type metadata.</param>
     public static void LogObject<T>(
@@ -40,18 +45,20 @@ public static partial class LoggerPrettyExtensions
             return;
 
         string safeTitle = SanitizeTitle(title);
-        string json = JsonSerializer.Serialize(value, jsonTypeInfo);
-        LogPrettyMessage(logger, level, safeTitle, json);
+        string rawJson = JsonSerializer.Serialize(value, jsonTypeInfo);
+        string safeJson = SanitizeJson(rawJson);
+        LogPrettyMessage(logger, level, safeTitle, safeJson);
     }
 
     /// <summary>
     /// Serializes <paramref name="value"/> with indented JSON options and logs it only when
     /// <paramref name="level"/> is enabled. Prefer the <see cref="JsonTypeInfo{T}"/> overload for NativeAOT/trimmed apps.
+    /// Do not pass unredacted secrets or sensitive PII.
     /// </summary>
     /// <typeparam name="T">Payload type.</typeparam>
     /// <param name="logger">Target logger.</param>
     /// <param name="level">Log level.</param>
-    /// <param name="title">Short descriptive heading (control characters stripped before logging).</param>
+    /// <param name="title">Short descriptive heading (sanitized and capped at 256 characters).</param>
     /// <param name="value">Object to serialize.</param>
     /// <param name="options">Optional serializer options (defaults to indented, ignore-null).</param>
     [RequiresUnreferencedCode("JSON serialization via reflection may break when trimming. Use the JsonTypeInfo<T> overload for AOT/trim compatibility.")]
@@ -70,32 +77,20 @@ public static partial class LoggerPrettyExtensions
             return;
 
         string safeTitle = SanitizeTitle(title);
-        string json = JsonSerializer.Serialize(value, options ?? PrettyOptions);
-        LogPrettyMessage(logger, level, safeTitle, json);
+        string rawJson = JsonSerializer.Serialize(value, options ?? PrettyOptions);
+        string safeJson = SanitizeJson(rawJson);
+        LogPrettyMessage(logger, level, safeTitle, safeJson);
     }
 
-    internal static string SanitizeTitle(string title)
+    internal static string SanitizeTitle(string title) =>
+        LogSanitizer.Sanitize(title, MaxTitleLength, allowNewlines: false);
+
+    private static string SanitizeJson(string json)
     {
-        bool needsClean = false;
-        foreach (char c in title)
-        {
-            if (char.IsControl(c))
-            {
-                needsClean = true;
-                break;
-            }
-        }
-
-        if (!needsClean)
-            return title;
-
-        return string.Create(title.Length, title, static (span, src) =>
-        {
-            for (int i = 0; i < src.Length; i++)
-                span[i] = char.IsControl(src[i]) ? ' ' : src[i];
-        });
+        string sanitized = LogSanitizer.Sanitize(json, MaxJsonLength, allowNewlines: true);
+        return json.Length > MaxJsonLength ? sanitized + "…(truncated)" : sanitized;
     }
 
-    [LoggerMessage(EventId = 2001, Message = "{Title}\n{Json}")]
+    [LoggerMessage(EventId = 2001, EventName = "PrettyObject", Message = "{Title}\n{Json}")]
     private static partial void LogPrettyMessage(ILogger logger, LogLevel level, string title, string json);
 }

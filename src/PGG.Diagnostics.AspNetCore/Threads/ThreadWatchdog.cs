@@ -5,8 +5,9 @@ using Microsoft.Extensions.Options;
 namespace PGG.Diagnostics.AspNetCore.Threads;
 
 /// <summary>
-/// Monitors ThreadPool availability and pending work on a dedicated background OS thread
+/// Monitors ThreadPool availability and injection-throttling pressure on a dedicated background OS thread
 /// so that actual ThreadPool starvation cannot stall or blind the watchdog itself.
+/// Detects both <c>WorkersMax</c> exhaustion and realistic <c>WorkersMin</c> hill-climbing backlog pressure.
 /// </summary>
 public sealed class ThreadWatchdog : IHostedService, IDisposable
 {
@@ -20,11 +21,18 @@ public sealed class ThreadWatchdog : IHostedService, IDisposable
     private readonly object _lifecycleLock = new();
     private CancellationTokenSource? _cts;
     private Thread? _thread;
-
-    private int _lowAvailStreak;
-    private int _zeroAvailStreak;
-    private long _sampleIndex;
+    private TaskCompletionSource? _exitedTcs;
     private bool _disposed;
+
+    private sealed class WatchState
+    {
+        public int LowAvailStreak;
+        public int CritStreak;
+        public long SampleIndex;
+        public long PrevPending;
+    }
+
+    private readonly WatchState _testState = new();
 
     /// <summary>Initializes a new instance of <see cref="ThreadWatchdog"/>.</summary>
     /// <param name="log">Target logger.</param>
@@ -51,42 +59,110 @@ public sealed class ThreadWatchdog : IHostedService, IDisposable
     /// <inheritdoc />
     public Task StartAsync(CancellationToken cancellationToken)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        cancellationToken.ThrowIfCancellationRequested();
 
         lock (_lifecycleLock)
         {
-            if (_thread is not null)
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            if (_thread is { IsAlive: true })
                 return Task.CompletedTask;
 
-            _cts = new CancellationTokenSource();
-            var ct = _cts.Token;
-            _thread = new Thread(() => RunLoop(ct))
+            var cts = new CancellationTokenSource();
+            var exited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var state = new WatchState();
+            var thread = new Thread(() => RunLoop(exited, state, cts.Token))
             {
                 Name = "PGG.ThreadWatchdog",
                 IsBackground = true,
             };
-            _thread.Start();
+
+            try
+            {
+                thread.Start();
+            }
+            catch
+            {
+                cts.Dispose();
+                throw;
+            }
+
+            _cts = cts;
+            _thread = thread;
+            _exitedTcs = exited;
         }
 
         return Task.CompletedTask;
     }
 
     /// <inheritdoc />
-    public Task StopAsync(CancellationToken cancellationToken)
+    public async Task StopAsync(CancellationToken cancellationToken)
+    {
+        CancellationTokenSource? cts;
+        TaskCompletionSource? exited;
+
+        lock (_lifecycleLock)
+        {
+            cts = _cts;
+            exited = _exitedTcs;
+            _cts = null;
+            _thread = null;
+            _exitedTcs = null;
+        }
+
+        if (cts is null)
+            return;
+
+        try
+        {
+            await cts.CancelAsync().ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+
+        bool joined = true;
+        if (exited is not null)
+        {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(StopJoinTimeout);
+            try
+            {
+                await exited.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                joined = false;
+                if (!cancellationToken.IsCancellationRequested)
+                    ThreadWatchMessages.JoinTimeout(_log, (int)StopJoinTimeout.TotalMilliseconds);
+            }
+        }
+
+        if (joined)
+            cts.Dispose();
+    }
+
+    /// <inheritdoc />
+    public void Dispose()
     {
         CancellationTokenSource? cts;
         Thread? thread;
 
         lock (_lifecycleLock)
         {
+            if (_disposed)
+                return;
+            _disposed = true;
             cts = _cts;
             thread = _thread;
             _cts = null;
             _thread = null;
+            _exitedTcs = null;
         }
 
         if (cts is null)
-            return Task.CompletedTask;
+            return;
 
         try
         {
@@ -94,25 +170,18 @@ public sealed class ThreadWatchdog : IHostedService, IDisposable
             bool joined = thread is null || thread.Join(StopJoinTimeout);
             if (joined)
                 cts.Dispose();
+            else
+                ThreadWatchMessages.JoinTimeout(_log, (int)StopJoinTimeout.TotalMilliseconds);
         }
         catch (ObjectDisposedException)
         {
             // Already disposed during concurrent teardown.
         }
-
-        return Task.CompletedTask;
     }
 
-    /// <inheritdoc />
-    public void Dispose()
-    {
-        if (_disposed)
-            return;
-        _disposed = true;
-        StopAsync(CancellationToken.None).GetAwaiter().GetResult();
-    }
+    internal void EvaluateSample(in ThreadStats.Snapshot s) => EvaluateSample(in s, _testState);
 
-    internal void EvaluateSample(in ThreadStats.Snapshot s)
+    private void EvaluateSample(in ThreadStats.Snapshot s, WatchState state)
     {
         int infoEvery = Math.Max(0, _opts.InfoEveryNSamples);
         int warnPct = Math.Clamp(_opts.WarnAvailPercent, 0, 100);
@@ -121,15 +190,17 @@ public sealed class ThreadWatchdog : IHostedService, IDisposable
 
         if (infoEvery > 0)
         {
-            _sampleIndex++;
-            if (_sampleIndex % infoEvery == 0)
+            state.SampleIndex++;
+            if (state.SampleIndex % infoEvery == 0)
             {
                 ThreadWatchMessages.PoolInfo(
                     _log,
                     s.WorkersUsed,
+                    s.WorkersMin,
                     s.WorkersMax,
                     s.WorkersAvail,
                     s.IoUsed,
+                    s.IoMin,
                     s.IoMax,
                     s.IoAvail,
                     s.ThreadPoolThreads,
@@ -139,58 +210,87 @@ public sealed class ThreadWatchdog : IHostedService, IDisposable
             }
         }
 
-        long availPct = s.WorkersMax <= 0 ? 100L : (long)s.WorkersAvail * 100L / s.WorkersMax;
-        if (availPct <= warnPct && s.Pending > 0)
+        bool workersExhausted = s.WorkersAvail == 0 && s.Pending > 0;
+        bool lowAvailMax = s.WorkersMax > 0
+            ? (long)s.WorkersAvail * 100L <= (long)warnPct * s.WorkersMax
+            : s.Pending > 0;
+        bool injectionPressure = s.WorkersMin > 0
+            && s.WorkersUsed >= s.WorkersMin
+            && s.Pending > 0
+            && s.Pending >= state.PrevPending;
+
+        if ((lowAvailMax || injectionPressure || workersExhausted) && s.Pending > 0)
         {
-            _lowAvailStreak++;
-            if (_lowAvailStreak >= warnConsec)
+            state.LowAvailStreak++;
+            if (state.LowAvailStreak >= warnConsec)
             {
-                ThreadWatchMessages.PoolWarn(_log, s.WorkersAvail, s.WorkersMax, s.Pending);
-                _lowAvailStreak = 0;
+                string reason = workersExhausted
+                    ? "no_available_workers"
+                    : lowAvailMax
+                        ? "low_available_workers"
+                        : "injection_throttling_pressure";
+                ThreadWatchMessages.PoolWarn(_log, reason, s.WorkersUsed, s.WorkersMin, s.WorkersAvail, s.WorkersMax, s.ThreadPoolThreads, s.Pending);
+                state.LowAvailStreak = 0;
             }
         }
         else
         {
-            _lowAvailStreak = 0;
+            state.LowAvailStreak = 0;
         }
 
-        if (s.WorkersAvail == 0 && s.Pending > 0)
+        bool severeSaturation = s.WorkersMin > 0
+            && s.ThreadPoolThreads >= s.WorkersMin
+            && s.WorkersUsed >= s.ThreadPoolThreads
+            && s.Pending > 0
+            && s.Pending >= state.PrevPending;
+
+        if (workersExhausted || severeSaturation)
         {
-            _zeroAvailStreak++;
-            if (_zeroAvailStreak >= critConsec)
+            state.CritStreak++;
+            if (state.CritStreak >= critConsec)
             {
-                ThreadWatchMessages.PoolCrit(_log, s.Pending);
-                _zeroAvailStreak = 0;
+                string reason = workersExhausted ? "no_available_workers" : "sustained_saturation_backlog";
+                ThreadWatchMessages.PoolCrit(_log, reason, s.WorkersUsed, s.WorkersAvail, s.ThreadPoolThreads, s.Pending);
+                state.CritStreak = 0;
             }
         }
         else
         {
-            _zeroAvailStreak = 0;
+            state.CritStreak = 0;
         }
+
+        state.PrevPending = s.Pending;
     }
 
-    private void RunLoop(CancellationToken ct)
+    private void RunLoop(TaskCompletionSource exited, WatchState state, CancellationToken ct)
     {
         int periodMs = Math.Max(MinPeriodMs, _opts.PeriodMs);
 
-        while (!ct.IsCancellationRequested)
+        try
         {
-            try
+            while (!ct.IsCancellationRequested)
             {
-                ThreadStats.Snapshot snapshot = _capture();
-                EvaluateSample(in snapshot);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (Exception ex)
-            {
-                ThreadWatchMessages.SampleFailed(_log, ex);
-            }
+                try
+                {
+                    ThreadStats.Snapshot snapshot = _capture();
+                    EvaluateSample(in snapshot, state);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    ThreadWatchMessages.SampleFailed(_log, ex);
+                }
 
-            if (ct.WaitHandle.WaitOne(periodMs))
-                break;
+                if (ct.WaitHandle.WaitOne(periodMs))
+                    break;
+            }
+        }
+        finally
+        {
+            exited.TrySetResult();
         }
     }
 }

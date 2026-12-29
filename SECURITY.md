@@ -2,9 +2,10 @@
 
 ## Supported Versions
 
-| Version | Supported |
-|---|---|
-| `0.1.0` | Yes |
+| Version | Target Framework | Supported |
+|---|---|---|
+| `0.1.0` | `net10.0` (LTS) | Yes |
+| `0.1.0` | `net8.0` (legacy compatibility) | Best-effort only — Microsoft ended `.NET 8` support on **November 10, 2026**. Upgrade to `net10.0`; `net8.0` multi-targeting is planned for removal in a future major/minor release. |
 
 ## Reporting a Vulnerability
 
@@ -21,7 +22,7 @@ Include, if possible:
 ## Scope
 
 In-scope reports for `PGG.Diagnostics.AspNetCore` include:
-- Security, authorization, validation, DoS, or data-integrity flaws in library code
+- Security, authorization, validation, DoS, log-injection, or IP-spoofing flaws in library code
 - Build/release workflow supply-chain vulnerabilities
 
 ## Response Targets

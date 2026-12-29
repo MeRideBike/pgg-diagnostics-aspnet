@@ -14,6 +14,10 @@ public sealed class MemoryWatchdog : BackgroundService
     private readonly ILogger<MemoryWatchdog> _log;
     private readonly MemoryWatchOptions _opts;
     private readonly Func<MemorySnapshot> _capture;
+    private readonly TimeProvider _timeProvider;
+
+    private DateTimeOffset _lastRssWarnUtc = DateTimeOffset.MinValue;
+    private DateTimeOffset _lastHeapWarnUtc = DateTimeOffset.MinValue;
 
     internal readonly record struct MemorySnapshot(
         double RssMb,
@@ -28,14 +32,15 @@ public sealed class MemoryWatchdog : BackgroundService
     /// <param name="log">Target logger.</param>
     /// <param name="opts">Watchdog options.</param>
     public MemoryWatchdog(ILogger<MemoryWatchdog> log, IOptions<MemoryWatchOptions> opts)
-        : this(log, opts, CaptureLive)
+        : this(log, opts, CaptureLive, TimeProvider.System)
     {
     }
 
     internal MemoryWatchdog(
         ILogger<MemoryWatchdog> log,
         IOptions<MemoryWatchOptions> opts,
-        Func<MemorySnapshot> capture)
+        Func<MemorySnapshot> capture,
+        TimeProvider? timeProvider = null)
     {
         ArgumentNullException.ThrowIfNull(log);
         ArgumentNullException.ThrowIfNull(opts);
@@ -44,30 +49,48 @@ public sealed class MemoryWatchdog : BackgroundService
         _log = log;
         _opts = opts.Value ?? new MemoryWatchOptions();
         _capture = capture;
+        _timeProvider = timeProvider ?? TimeProvider.System;
+
+        ValidateThreshold(_opts.WarnRssMb, nameof(MemoryWatchOptions.WarnRssMb));
+        ValidateThreshold(_opts.WarnHeapMb, nameof(MemoryWatchOptions.WarnHeapMb));
+        if (_opts.WarnCooldown < TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(opts), _opts.WarnCooldown, "WarnCooldown must be non-negative.");
     }
 
     /// <inheritdoc />
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        if (stoppingToken.IsCancellationRequested)
+            return;
+
+        await Task.Yield();
+
         int periodMs = Math.Max(MinPeriodMs, _opts.PeriodMs);
-        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(periodMs));
+        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(periodMs), _timeProvider);
 
         try
         {
             do
             {
-                try
+                bool shouldSample = _log.IsEnabled(LogLevel.Information)
+                    || (_opts.WarnRssMb > 0 && _log.IsEnabled(LogLevel.Warning))
+                    || (_opts.WarnHeapMb > 0 && _log.IsEnabled(LogLevel.Warning));
+
+                if (shouldSample)
                 {
-                    MemorySnapshot s = _capture();
-                    EvaluateSample(in s);
-                }
-                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-                {
-                    break;
-                }
-                catch (Exception ex)
-                {
-                    MemoryWatchMessages.SampleFailed(_log, ex);
+                    try
+                    {
+                        MemorySnapshot s = _capture();
+                        EvaluateSample(in s);
+                    }
+                    catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                    {
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        MemoryWatchMessages.SampleFailed(_log, ex);
+                    }
                 }
             }
             while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false));
@@ -82,11 +105,28 @@ public sealed class MemoryWatchdog : BackgroundService
     {
         MemoryWatchMessages.SampleInfo(_log, s.RssMb, s.PrivMb, s.HeapMb, s.Threads, s.Gc0, s.Gc1, s.Gc2);
 
-        if (_opts.WarnRssMb > 0 && s.RssMb >= _opts.WarnRssMb)
-            MemoryWatchMessages.HighRssWarning(_log, s.RssMb, _opts.WarnRssMb, s.PrivMb);
+        DateTimeOffset now = _timeProvider.GetUtcNow();
+        TimeSpan cooldown = _opts.WarnCooldown;
 
-        if (_opts.WarnHeapMb > 0 && s.HeapMb >= _opts.WarnHeapMb)
+        if (_opts.WarnRssMb > 0 && s.RssMb >= _opts.WarnRssMb &&
+            (cooldown == TimeSpan.Zero || now - _lastRssWarnUtc >= cooldown))
+        {
+            _lastRssWarnUtc = now;
+            MemoryWatchMessages.HighRssWarning(_log, s.RssMb, _opts.WarnRssMb, s.PrivMb);
+        }
+
+        if (_opts.WarnHeapMb > 0 && s.HeapMb >= _opts.WarnHeapMb &&
+            (cooldown == TimeSpan.Zero || now - _lastHeapWarnUtc >= cooldown))
+        {
+            _lastHeapWarnUtc = now;
             MemoryWatchMessages.HighHeapWarning(_log, s.HeapMb, _opts.WarnHeapMb, s.Gc2);
+        }
+    }
+
+    private static void ValidateThreshold(double value, string paramName)
+    {
+        if (double.IsNaN(value) || double.IsInfinity(value) || value < 0)
+            throw new ArgumentOutOfRangeException(paramName, value, "Memory warning threshold must be finite and non-negative.");
     }
 
     private static MemorySnapshot CaptureLive()

@@ -63,7 +63,6 @@ jobs:
         run: dotnet test PGG.Diagnostics.AspNetCore.sln --no-build --configuration Release --collect:"XPlat Code Coverage" --logger trx --results-directory ./TestResults --verbosity normal
       - name: Run sample demo
         run: dotnet run --project samples/PGG.Diagnostics.AspNetCore.Demo/PGG.Diagnostics.AspNetCore.Demo.csproj --no-build --configuration Release -- --smoke-test
-      # Optional: if enabling samples/PGG.Diagnostics.AspNetCore.Playground, insert templates/playground/ci-publish-step.yml here.
       - name: Pack NuGet and symbols
         if: matrix.os == 'ubuntu-latest'
         run: dotnet pack src/PGG.Diagnostics.AspNetCore/PGG.Diagnostics.AspNetCore.csproj --no-build --configuration Release --output ./artifacts
@@ -92,7 +91,6 @@ jobs:
           nuspec="$(unzip -p "$nupkg" PGG.Diagnostics.AspNetCore.nuspec)"
           echo "$nuspec"
           echo "$nuspec" | grep -q '<license type="expression">PolyForm-Noncommercial-1.0.0</license>' || { echo "::error::Unexpected license in nuspec"; exit 1; }
-          # Remove this block if the library intentionally declares runtime NuGet dependencies.
           if echo "$nuspec" | grep -q '<dependency '; then
             echo "::error::Core package must have zero external NuGet dependencies."
             exit 1

@@ -5,10 +5,10 @@
 [![Release](https://img.shields.io/github/v/release/MeRideBike/pgg-diagnostics-aspnet?include_prereleases&label=release)](https://github.com/MeRideBike/pgg-diagnostics-aspnet/releases)
 [![SLSA Provenance](https://img.shields.io/badge/provenance-SLSA%20attested-blue)](https://github.com/MeRideBike/pgg-diagnostics-aspnet/releases)
 [![.NET 10 LTS | .NET 8](https://img.shields.io/badge/.NET-10%20LTS%20%7C%208%20(legacy)-512BD4)](https://dotnet.microsoft.com/en-us/download/dotnet)
-[![NativeAOT & Trimmable](https://img.shields.io/badge/AOT%20%26%20Trim-Compatible-brightgreen)](#build-test--pack)
+[![AOT & Trim Analyzer-Verified](https://img.shields.io/badge/AOT%20%26%20Trim-Analyzer--verified-brightgreen)](#build-test--pack)
 [![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-orange)](https://polyformproject.org/licenses/noncommercial/1.0.0)
 
-Lightweight ASP.NET Core diagnostics, dedicated-thread ThreadPool and memory watchdogs, structured console formatting, proxy-safe request logging, and non-overlapping `PeriodicTimer` background tasks.
+Lightweight ASP.NET Core diagnostics, dedicated-thread ThreadPool and memory watchdogs, sanitized structured console formatting, fail-closed proxy-safe request logging, and non-overlapping `PeriodicTimer` background tasks.
 
 [Run the Demo](#runnable-demo) · [Configuration](https://github.com/MeRideBike/pgg-diagnostics-aspnet/blob/main/docs/configuration.md) · [Architecture](https://github.com/MeRideBike/pgg-diagnostics-aspnet/blob/main/docs/architecture.md) · [Operations](https://github.com/MeRideBike/pgg-diagnostics-aspnet/blob/main/docs/operations.md) · [ADRs](https://github.com/MeRideBike/pgg-diagnostics-aspnet/blob/main/docs/adr/README.md) · [Security](https://github.com/MeRideBike/pgg-diagnostics-aspnet/blob/main/SECURITY.md)
 
@@ -34,37 +34,44 @@ builder.Services.AddPggRequestLogging(opts =>
 {
     opts.SlowRequestMs = 500;
     opts.SampleEveryN = 20;
-    opts.TrustForwardedHeaders = false; // Enable only behind a trusted reverse proxy + TrustedProxies CIDR list
+    opts.TrustForwardedHeaders = false; // Enable only behind TrustedProxies CIDR allowlist
 });
 builder.Services.AddThreadWatchdog();
 builder.Services.AddMemoryWatchdog(opts => opts.WarnRssMb = 1024);
 builder.Services.AddRefreshTask<MyCleanupTask>();
 
 var app = builder.Build();
+// Recommended pipeline order: UseForwardedHeaders -> UseExceptionHandler -> correlation scope -> UsePggRequestLogging -> UseCors -> UseAuthentication -> UseAuthorization
 app.UsePggRequestLogging();
 app.Run();
 ```
 
 ## Key Features
 
-- **`SpacerConsoleFormatter`** — dotted category trimming (`TailSegments` + `CategoryWhitelist`), aligned multi-line messages and exceptions, bracket-preserving `key=value` reflow, separator-based splitting, scope rendering (`IncludeScopes`), optional ANSI level colors, `InvariantCulture` timestamps, and honored `AddBlankSpacerLine`.
-- **`RequestLogMiddleware`** — source-generated structured logging (`EventId 1001–1004, 1011–1012`), configurable `ExcludedPaths` & `UserClaimTypes`, uniform `Interlocked` sampling, slow/5xx escalation with `ThreadStats` snapshots, single-emission exception logging, ASCII control-character sanitization, **fail-closed `TrustForwardedHeaders = false`**, optional `TrustedProxies` IP/CIDR allowlist (`System.Net.IPNetwork`), and IPv6-safe client IP parsing.
-- **`ThreadWatchdog` & `ThreadStats`** — monitors ThreadPool workers/I/O/pending items on a **dedicated background OS thread** (`IsBackground = true`, `WaitHandle.WaitOne`) so real ThreadPool starvation cannot stall starvation alerts; disposes `Process` handles cleanly.
-- **`MemoryWatchdog`** — `PeriodicTimer`-based RSS / private memory / GC heap / GC generation logger with optional `WarnRssMb`/`WarnHeapMb` warnings and proper `Process` disposal.
-- **`UniversalRefresher` (`IRefreshTask`)** — runs each task on its own disposed `PeriodicTimer` loop with startup jitter, non-overlapping tick skipping, per-tick `AsyncServiceScope` isolation, error backoff, and graceful shutdown that awaits in-flight runs.
-- **`LoggerPrettyExtensions.LogObject`** — `IsEnabled`-guarded pretty JSON logging with an AOT-safe `JsonTypeInfo<T>` overload and sanitized titles.
+- **`SpacerConsoleFormatter`** — dot-boundary category trimming (`TailSegments` + `CategoryWhitelist`), sanitized messages/categories/multi-line scopes/exceptions (`LogSanitizer` strips C0/DEL/C1/ESC/CSI/Unicode line & bidi controls), aligned multi-line rendering, `O(n)` length-bounded bracket-preserving `key=value` reflow, separator-based splitting, optional ANSI level colors, `InvariantCulture` timestamps (with invalid-format fallback and automatic trailing space), `volatile` live reload, and honored `AddBlankSpacerLine`.
+- **`RequestLogMiddleware`** — source-generated structured logging (`EventId 1001–1005, 1011–1012`), segment-boundary `ExcludedPaths` suppression (routine fast `<400` requests only; `4xx`/`5xx`/slow always log), configurable `UserClaimTypes`, uniform `Interlocked` sampling, cooldown-gated `ThreadStats` snapshots (`ThreadPoolSnapshotCooldownMs`), client-abort handling (`1005` status `499`), single-emission exception logging, **fail-closed `TrustForwardedHeaders = false`**, required `TrustedProxies` IP/CIDR allowlist (unless `AllowAnyProxy = true`), explicit `ForwardedHeaderSources` allowlist (default `XForwardedFor`), **right-to-left hop peeling** with quote-aware RFC 7239 `Forwarded` parsing (no regex), canonical IPv4/IPv6 parsing (rejecting zone IDs and octal forms), and RFC 6890 `IsPublic`.
+- **`ThreadWatchdog` & `ThreadStats`** — monitors ThreadPool workers/min/max/I/O/pending items on a **dedicated background OS thread** (`IsBackground = true`, `WaitHandle.WaitOne`) detecting both `WorkersMax` exhaustion and realistic `WorkersMin` hill-climbing backlog pressure; disposes `Process` handles cleanly, honors `StopAsync` cancellation, logs `2105` on join timeout, and isolates per-run streak state.
+- **`MemoryWatchdog`** — `PeriodicTimer`-based RSS / private memory / GC heap / thread count / GC generation logger with finite-validated `WarnRssMb`/`WarnHeapMb` thresholds, `WarnCooldown` rate limiting, `TimeProvider` injection, skipped capture when logging/thresholds are inactive, and proper `Process` disposal.
+- **`UniversalRefresher` (`IRefreshTask`)** — runs each task on its own disposed `PeriodicTimer` loop with validated bounds, overflow-safe startup jitter, non-overlapping tick skipping, per-tick `AsyncServiceScope` isolation, saturated error backoff, duplicate-name warning (`2306`), top-level loop fault isolation (`2305`), and graceful shutdown awaiting in-flight runs.
+- **`LoggerPrettyExtensions.LogObject`** — `IsEnabled`-guarded JSON logging with an AOT-safe `JsonTypeInfo<T>` overload, sanitized length-capped titles (`256` chars), and sanitized JSON payloads (`64 KiB` cap).
 
 ## Installation
 
 Packages are distributed via **[GitHub Releases](https://github.com/MeRideBike/pgg-diagnostics-aspnet/releases)** (not published to `nuget.org`). Each release includes `PGG.Diagnostics.AspNetCore.<version>.nupkg`, `PGG.Diagnostics.AspNetCore.<version>.snupkg`, `SHA256SUMS.txt`, and SLSA build provenance attestations.
 
+Verify checksums and build provenance before installing from a local feed:
+
 ```bash
+mkdir -p ./packages
+gh release download v0.1.0 --repo MeRideBike/pgg-diagnostics-aspnet --dir ./packages
+(cd ./packages && sha256sum -c SHA256SUMS.txt)
+gh attestation verify ./packages/PGG.Diagnostics.AspNetCore.0.1.0.nupkg --repo MeRideBike/pgg-diagnostics-aspnet
 dotnet add package PGG.Diagnostics.AspNetCore --source ./packages --version 0.1.0
 ```
 
 ## Runnable Demo
 
-Run the included minimal ASP.NET Core sample (pass `-- --smoke-test` to exercise `/healthz`, `/ok`, `/slow`, `/boom`, watchdogs, and a sample `IRefreshTask` and exit automatically):
+Run the included minimal ASP.NET Core sample (pass `-- --smoke-test` to exercise `/healthz`, `/ok`, `/slow`, `/boom`, `/throw`, `ThreadWatchdog`, `MemoryWatchdog`, and `HeartbeatRefreshTask` with telemetry assertions and exit automatically):
 
 ```bash
 dotnet run --project samples/PGG.Diagnostics.AspNetCore.Demo/PGG.Diagnostics.AspNetCore.Demo.csproj --configuration Release -- --smoke-test
@@ -75,18 +82,20 @@ dotnet run --project samples/PGG.Diagnostics.AspNetCore.Demo/PGG.Diagnostics.Asp
 ```text
 pgg-diagnostics-aspnet/
 ├── src/PGG.Diagnostics.AspNetCore/           # Zero-external-dep net10.0 + net8.0 library
-│   ├── Logging/                              # SpacerConsoleFormatter & LoggerPrettyExtensions
+│   ├── Logging/                              # LogSanitizer, SpacerConsoleFormatter & LoggerPrettyExtensions
 │   ├── Threads/                              # ThreadStats & dedicated-thread ThreadWatchdog
 │   ├── Memory/                               # MemoryWatchdog & options
 │   ├── Middleware/                           # RequestLogMiddleware & proxy-safe IP/UA parser
 │   └── Tasks/                                # UniversalRefresher & IRefreshTask
 ├── tests/PGG.Diagnostics.AspNetCore.Tests/   # Semantic xUnit suite + coverage
-├── samples/PGG.Diagnostics.AspNetCore.Demo/  # Runnable ASP.NET Core demo (--smoke-test in CI)
+├── samples/PGG.Diagnostics.AspNetCore.Demo/  # Runnable ASP.NET Core demo (--smoke-test in CI/Release)
 ├── docs/                                     # Architecture, configuration, operations, ADRs
 └── .github/                                  # SHA-pinned CI, CodeQL, Release (SLSA), rulesets
 ```
 
 ## Build, Test & Pack
+
+Core library builds with `<IsTrimmable>true</IsTrimmable>` and `<IsAotCompatible>true</IsAotCompatible>` (analyzer-verified; publish-time AOT/trim consumer testing is tracked as a future CI enhancement).
 
 ```bash
 dotnet restore PGG.Diagnostics.AspNetCore.sln

@@ -8,8 +8,8 @@ using Microsoft.Extensions.Options;
 namespace PGG.Diagnostics.AspNetCore.Logging;
 
 /// <summary>
-/// Readable console formatter supporting dotted-category trimming, scope rendering,
-/// aligned multi-line messages and exceptions, bracket-preserving <c>key=value</c> reflow,
+/// Readable console formatter supporting dotted-category trimming, sanitized scope rendering,
+/// aligned multi-line messages and exceptions, bracket-preserving O(n) <c>key=value</c> reflow,
 /// separator-based splitting, optional ANSI level colors, and optional blank spacer lines.
 /// </summary>
 public sealed class SpacerConsoleFormatter : ConsoleFormatter, IDisposable
@@ -17,9 +17,13 @@ public sealed class SpacerConsoleFormatter : ConsoleFormatter, IDisposable
     /// <summary>Formatter name registered with <see cref="ConsoleLoggerOptions.FormatterName"/>.</summary>
     public const string FormatterName = "spacer";
 
+    private const int MaxIndent = 64;
+    private const int MaxAutoReflowLength = 16 * 1024;
+    private const int MaxScopeLength = 1024;
+
     private readonly IDisposable? _optionsReloadToken;
     private readonly TimeProvider _timeProvider;
-    private SpacerConsoleFormatterOptions _opts;
+    private volatile SpacerConsoleFormatterOptions _opts;
 
     /// <summary>Initializes a new instance of <see cref="SpacerConsoleFormatter"/>.</summary>
     /// <param name="options">Monitored formatter options.</param>
@@ -38,6 +42,10 @@ public sealed class SpacerConsoleFormatter : ConsoleFormatter, IDisposable
     }
 
     /// <inheritdoc />
+    /// <remarks>
+    /// Thread-safe when invoked with per-call <see cref="TextWriter"/> instances (as standard <c>ConsoleLogger</c> does).
+    /// Callers passing a shared <see cref="TextWriter"/> across threads must synchronize writes externally.
+    /// </remarks>
     public override void Write<TState>(
         in LogEntry<TState> logEntry,
         IExternalScopeProvider? scopeProvider,
@@ -45,25 +53,28 @@ public sealed class SpacerConsoleFormatter : ConsoleFormatter, IDisposable
     {
         ArgumentNullException.ThrowIfNull(textWriter);
 
-        var opts = _opts;
-        string msg = logEntry.Formatter?.Invoke(logEntry.State, logEntry.Exception)
+        SpacerConsoleFormatterOptions opts = _opts;
+        string msgRaw = logEntry.Formatter?.Invoke(logEntry.State, logEntry.Exception)
             ?? logEntry.State?.ToString()
             ?? string.Empty;
 
-        if (msg.Length == 0 && logEntry.Exception is null)
+        if (msgRaw.Length == 0 && logEntry.Exception is null)
             return;
+
+        string msg = LogSanitizer.Sanitize(msgRaw, msgRaw.Length, allowNewlines: true);
 
         DateTimeOffset now = opts.UseUtcTimestamp
             ? _timeProvider.GetUtcNow()
             : _timeProvider.GetLocalNow();
 
-        string timeFmt = ResolveTimeFormat(opts);
-        string stamp = now.ToString(timeFmt, CultureInfo.InvariantCulture);
+        string stamp = FormatTimestamp(now, opts);
 
         string levelRaw = LevelToken(logEntry.LogLevel);
         string levelDisplay = opts.UseAnsiColors ? Colorize(logEntry.LogLevel, levelRaw) : levelRaw;
 
-        string catRaw = string.IsNullOrEmpty(logEntry.Category) ? "-" : logEntry.Category;
+        string catRaw = string.IsNullOrEmpty(logEntry.Category)
+            ? "-"
+            : LogSanitizer.Sanitize(logEntry.Category, logEntry.Category.Length);
         string cat = KeepFull(catRaw, opts.CategoryWhitelist) ? catRaw : TrimTail(catRaw, opts.TailSegments);
 
         int plainHeaderLen = stamp.Length + levelRaw.Length + 2 + cat.Length + 1;
@@ -83,31 +94,40 @@ public sealed class SpacerConsoleFormatter : ConsoleFormatter, IDisposable
         header.Append(' ');
         string headerStr = header.ToString();
 
-        int padLen = plainHeaderLen + Math.Max(0, opts.ContinuationIndentExtra);
-        string pad = new(' ', padLen);
-        string nestedPad = pad + new string(' ', Math.Max(0, opts.NestedIndent));
+        string? pad = null;
+        string GetPad()
+        {
+            if (pad is not null)
+                return pad;
+            int padLen = plainHeaderLen + Math.Clamp(opts.ContinuationIndentExtra, 0, MaxIndent);
+            pad = new string(' ', padLen);
+            return pad;
+        }
 
-        // 1) Explicit embedded newlines
-        if (msg.Contains('\n', StringComparison.Ordinal))
+        // 1) Explicit embedded newlines (including bare '\r')
+        if (msg.AsSpan().IndexOfAny('\n', '\r') >= 0)
         {
             using var sr = new StringReader(msg);
             string? line;
             bool first = true;
             while ((line = sr.ReadLine()) is not null)
             {
-                textWriter.Write(first ? headerStr : pad);
+                textWriter.Write(first ? headerStr : GetPad());
                 first = false;
                 textWriter.WriteLine(line);
             }
 
-            WriteScopesAndException(scopeProvider, logEntry.Exception, textWriter, pad, opts);
+            WriteScopesAndException(scopeProvider, logEntry.Exception, textWriter, GetPad, opts);
             return;
         }
 
-        // 2) Auto multiline for k=v streams
+        // 2) Auto multiline for k=v streams (O(n), bounded length, short-circuits without '=')
         if (opts.AutoMultilineKeyValues &&
+            msg.Length <= MaxAutoReflowLength &&
+            msg.Contains('=', StringComparison.Ordinal) &&
             TryReflowKeyValues(msg, opts.AutoMultilineMinPairs, out string headText, out List<string> pairs))
         {
+            string nestedPad = GetPad() + new string(' ', Math.Clamp(opts.NestedIndent, 0, MaxIndent));
             textWriter.Write(headerStr);
             textWriter.WriteLine(headText);
             foreach (string kv in pairs)
@@ -116,7 +136,7 @@ public sealed class SpacerConsoleFormatter : ConsoleFormatter, IDisposable
                 textWriter.WriteLine(kv);
             }
 
-            WriteScopesAndException(scopeProvider, logEntry.Exception, textWriter, pad, opts);
+            WriteScopesAndException(scopeProvider, logEntry.Exception, textWriter, GetPad, opts);
             return;
         }
 
@@ -124,6 +144,7 @@ public sealed class SpacerConsoleFormatter : ConsoleFormatter, IDisposable
         if (ShouldForceMultiline(catRaw, cat, opts.ForceMultilineCategories) &&
             TryForcedSplit(msg, opts.ForceMultilineSeparators, out string firstChunk, out List<string> chunks))
         {
+            string nestedPad = GetPad() + new string(' ', Math.Clamp(opts.NestedIndent, 0, MaxIndent));
             textWriter.Write(headerStr);
             textWriter.WriteLine(firstChunk);
             foreach (string chunk in chunks)
@@ -132,54 +153,92 @@ public sealed class SpacerConsoleFormatter : ConsoleFormatter, IDisposable
                 textWriter.WriteLine(chunk);
             }
 
-            WriteScopesAndException(scopeProvider, logEntry.Exception, textWriter, pad, opts);
+            WriteScopesAndException(scopeProvider, logEntry.Exception, textWriter, GetPad, opts);
             return;
         }
 
         // 4) Default single line
         textWriter.Write(headerStr);
         textWriter.WriteLine(msg);
-        WriteScopesAndException(scopeProvider, logEntry.Exception, textWriter, pad, opts);
+        WriteScopesAndException(scopeProvider, logEntry.Exception, textWriter, GetPad, opts);
     }
 
     /// <inheritdoc />
     public void Dispose() => _optionsReloadToken?.Dispose();
 
-    private static string ResolveTimeFormat(SpacerConsoleFormatterOptions opts)
+    private static string FormatTimestamp(DateTimeOffset now, SpacerConsoleFormatterOptions opts)
     {
-        if (!string.IsNullOrWhiteSpace(opts.TimeFormat))
-            return opts.TimeFormat;
-        if (!string.IsNullOrWhiteSpace(opts.TimestampFormat))
-            return opts.TimestampFormat;
-        if (opts.UseUtcTimestamp)
-            return opts.ShowDate ? "yyyy-MM-dd HH:mm:ss'Z' " : "HH:mm:ss'Z' ";
-        return opts.ShowDate ? "yyyy-MM-dd HH:mm:ss " : "HH:mm:ss ";
+        string fallback = opts.UseUtcTimestamp
+            ? (opts.ShowDate ? "yyyy-MM-dd HH:mm:ss'Z' " : "HH:mm:ss'Z' ")
+            : (opts.ShowDate ? "yyyy-MM-dd HH:mm:ss " : "HH:mm:ss ");
+
+        string timeFmt = !string.IsNullOrWhiteSpace(opts.TimeFormat)
+            ? opts.TimeFormat
+            : !string.IsNullOrWhiteSpace(opts.TimestampFormat)
+                ? opts.TimestampFormat
+                : fallback;
+
+        string stamp;
+        try
+        {
+            stamp = now.ToString(timeFmt, CultureInfo.InvariantCulture);
+        }
+        catch (FormatException)
+        {
+            stamp = now.ToString(fallback, CultureInfo.InvariantCulture);
+        }
+
+        if (stamp.Length > 0 && !char.IsWhiteSpace(stamp[^1]))
+            stamp += ' ';
+
+        return stamp;
     }
 
     private static void WriteScopesAndException(
         IExternalScopeProvider? scopeProvider,
         Exception? ex,
         TextWriter textWriter,
-        string pad,
+        Func<string> getPad,
         SpacerConsoleFormatterOptions opts)
     {
         if (opts.IncludeScopes && scopeProvider is not null)
         {
+            string pad = getPad();
             scopeProvider.ForEachScope(static (scope, state) =>
             {
-                string? s = scope?.ToString();
-                if (!string.IsNullOrEmpty(s))
+                string? raw;
+                try
+                {
+                    raw = scope?.ToString();
+                }
+                catch
+                {
+                    raw = "<scope-error>";
+                }
+
+                if (string.IsNullOrEmpty(raw))
+                    return;
+
+                string safe = LogSanitizer.Sanitize(raw, MaxScopeLength, allowNewlines: true);
+                using var sr = new StringReader(safe);
+                string? line;
+                bool first = true;
+                while ((line = sr.ReadLine()) is not null)
                 {
                     state.Writer.Write(state.Pad);
-                    state.Writer.Write("=> ");
-                    state.Writer.WriteLine(s);
+                    state.Writer.Write(first ? "=> " : "   ");
+                    first = false;
+                    state.Writer.WriteLine(line);
                 }
             }, (Writer: textWriter, Pad: pad));
         }
 
         if (ex is not null)
         {
-            using var sr = new StringReader(ex.ToString());
+            string pad = getPad();
+            string exText = ex.ToString();
+            string safeEx = LogSanitizer.Sanitize(exText, exText.Length, allowNewlines: true);
+            using var sr = new StringReader(safeEx);
             string? line;
             while ((line = sr.ReadLine()) is not null)
             {
@@ -213,6 +272,12 @@ public sealed class SpacerConsoleFormatter : ConsoleFormatter, IDisposable
         _ => token,
     };
 
+    private static bool MatchesCategorySuffix(string cat, string candidate) =>
+        cat.Equals(candidate, StringComparison.Ordinal) ||
+        (cat.Length > candidate.Length &&
+         cat[cat.Length - candidate.Length - 1] == '.' &&
+         cat.EndsWith(candidate, StringComparison.Ordinal));
+
     private static bool KeepFull(string cat, string[]? whitelist)
     {
         if (whitelist is null || whitelist.Length == 0)
@@ -222,7 +287,7 @@ public sealed class SpacerConsoleFormatter : ConsoleFormatter, IDisposable
         {
             if (string.IsNullOrWhiteSpace(w))
                 continue;
-            if (cat.Equals(w, StringComparison.Ordinal) || cat.EndsWith(w, StringComparison.Ordinal))
+            if (MatchesCategorySuffix(cat, w))
                 return true;
         }
 
@@ -234,11 +299,18 @@ public sealed class SpacerConsoleFormatter : ConsoleFormatter, IDisposable
         if (tailSegments <= 0)
             return cat;
 
-        string[] parts = cat.Split('.');
-        if (parts.Length <= tailSegments)
-            return cat;
+        int found = 0;
+        for (int i = cat.Length - 1; i >= 0; i--)
+        {
+            if (cat[i] == '.')
+            {
+                found++;
+                if (found == tailSegments)
+                    return cat[(i + 1)..];
+            }
+        }
 
-        return string.Join('.', parts[^tailSegments..]);
+        return cat;
     }
 
     private static bool ShouldForceMultiline(string rawCat, string trimmedCat, string[]? forceList)
@@ -250,7 +322,7 @@ public sealed class SpacerConsoleFormatter : ConsoleFormatter, IDisposable
         {
             if (string.IsNullOrWhiteSpace(f))
                 continue;
-            if (rawCat.EndsWith(f, StringComparison.Ordinal) || trimmedCat.EndsWith(f, StringComparison.Ordinal))
+            if (MatchesCategorySuffix(rawCat, f) || MatchesCategorySuffix(trimmedCat, f))
                 return true;
         }
 
@@ -318,16 +390,32 @@ public sealed class SpacerConsoleFormatter : ConsoleFormatter, IDisposable
         if (firstKv < 0)
             return false;
 
+        var current = new StringBuilder();
         for (int i = firstKv; i < tokens.Count; i++)
         {
             string t = tokens[i];
             if (LooksLikeKv(t))
-                pairs.Add(t);
-            else if (pairs.Count > 0)
-                pairs[^1] = pairs[^1] + " " + t;
+            {
+                if (current.Length > 0)
+                {
+                    pairs.Add(current.ToString());
+                    current.Clear();
+                }
+
+                current.Append(t);
+            }
+            else if (current.Length > 0)
+            {
+                current.Append(' ').Append(t);
+            }
             else
+            {
                 return false;
+            }
         }
+
+        if (current.Length > 0)
+            pairs.Add(current.ToString());
 
         if (pairs.Count < Math.Max(1, minPairs))
         {
