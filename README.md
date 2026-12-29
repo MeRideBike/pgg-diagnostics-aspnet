@@ -77,6 +77,77 @@ Run the included minimal ASP.NET Core sample (pass `-- --smoke-test` to exercise
 dotnet run --project samples/PGG.Diagnostics.AspNetCore.Demo/PGG.Diagnostics.AspNetCore.Demo.csproj --configuration Release -- --smoke-test
 ```
 
+### Sample Output
+
+Excerpt captured from `PGG.Diagnostics.AspNetCore.Demo -- --smoke-test` showing `SpacerConsoleFormatter`, `UniversalRefresher`, `ThreadWatchdog`, `MemoryWatchdog`, `LoggerPrettyExtensions.LogObject`, and `RequestLogMiddleware` (`1002` slow warning, `1004` ThreadPool snapshot, and `1003` unhandled exception with aligned stack trace):
+
+```text
+00:32:31Z info: UniversalRefresher[2301] Refresher task demo-heartbeat starting with interval 00:00:00.2500000 and initialDelay 00:00:00.0250000
+
+00:32:31Z info: ThreadWatchdog[2101] ThreadPool snapshot
+                                       workersUsed=1
+                                       workersMin=32
+                                       workersMax=32767
+                                       workersAvail=32766
+                                       ioUsed=0
+                                       ioMin=1
+                                       ioMax=1000
+                                       ioAvail=1000
+                                       tpThreads=4
+                                       procThreads=51
+                                       pending=0
+                                       completed=2
+
+00:32:31Z info: MemoryWatchdog[2201] MemWatch
+                                       rssMb=44.7
+                                       privMb=27.3
+                                       heapMb=1.6
+                                       threads=51
+                                       gc0=0
+                                       gc1=0
+                                       gc2=0
+
+00:32:32Z info: HeartbeatRefreshTask[2001] Demo heartbeat snapshot
+                                           {
+                                             "Service": "pgg-diagnostics-demo",
+                                             "ActiveWorkers": 2
+                                           }
+
+00:32:32Z warn: RequestLogMiddleware[1002] req GET /ok
+                                             durMs=54.4
+                                             status=200
+                                             ip=127.0.0.1
+                                             user=anon
+                                             ua=-
+                                           => SpanId:2b75d90a4468f566, TraceId:5618200dcfc2858899f10d1f1445fa9f, ParentId:0000000000000000
+                                           => ConnectionId:0HNR58CSUGV72
+                                           => RequestPath:/ok RequestId:0HNR58CSUGV72:00000001
+
+00:32:32Z info: RequestLogMiddleware[1004] ThreadPool snapshot
+                                             workersUsed=2/32767 avail=32765
+                                             ioUsed=0/1000
+                                             threads=58
+                                             pending=0
+                                           => SpanId:2b75d90a4468f566, TraceId:5618200dcfc2858899f10d1f1445fa9f, ParentId:0000000000000000
+                                           => ConnectionId:0HNR58CSUGV72
+                                           => RequestPath:/ok RequestId:0HNR58CSUGV72:00000001
+
+00:32:32Z fail: RequestLogMiddleware[1003] req GET /throw
+                                             durMs=1.2
+                                             status=500
+                                             ip=127.0.0.1
+                                             user=anon
+                                             ua=-
+                                           => SpanId:e38eaba358200a89, TraceId:90695848e85c06f91681a3985315c234, ParentId:0000000000000000
+                                           => ConnectionId:0HNR58CSUGV72
+                                           => RequestPath:/throw RequestId:0HNR58CSUGV72:00000005
+                                           System.InvalidOperationException: Simulated unhandled exception
+                                              at PGG.Diagnostics.AspNetCore.Demo.Program.<>c.<Main>b__0_10() in /_/samples/PGG.Diagnostics.AspNetCore.Demo/Program.cs:line 152
+                                              at lambda_method5(Closure, Object, HttpContext)
+                                              at Microsoft.AspNetCore.Routing.EndpointMiddleware.Invoke(HttpContext httpContext)
+                                              at PGG.Diagnostics.AspNetCore.Middleware.RequestLogMiddleware.InvokeAsync(HttpContext context) in /_/src/PGG.Diagnostics.AspNetCore/Middleware/RequestLogMiddleware.cs:line 98
+```
+
 ## Project Structure
 
 ```text
