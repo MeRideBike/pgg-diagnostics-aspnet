@@ -61,6 +61,8 @@ public sealed class RequestLogOptions
     /// Gets or sets which proxy headers are trusted when <see cref="TrustForwardedHeaders"/> is <c>true</c>.
     /// Defaults to <see cref="ForwardedHeaderSources.XForwardedFor"/> so unstripped <c>Forwarded</c>,
     /// <c>CF-Connecting-IP</c>, or <c>X-Real-IP</c> headers cannot override a proxy-managed <c>X-Forwarded-For</c>.
+    /// When multiple flags are enabled, a present higher-priority header that fails validation or size bounds
+    /// falls through to the next enabled source; enable only headers your proxy actively overwrites or strips.
     /// </summary>
     public ForwardedHeaderSources ForwardedHeaders { get; set; } = ForwardedHeaderSources.XForwardedFor;
 

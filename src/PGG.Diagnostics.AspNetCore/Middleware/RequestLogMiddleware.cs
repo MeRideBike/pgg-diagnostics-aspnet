@@ -128,10 +128,10 @@ public sealed class RequestLogMiddleware
                 string user = GetUser(context);
                 string ua = GetUaShort(context);
                 RequestLogMessages.RequestError(_log, method, path, errorMs, status, ip, user, ua, ex);
-            }
 
-            if (_opts.LogThreadPoolSnapshot)
-                TryLogThreadPoolSnapshot();
+                if (_opts.LogThreadPoolSnapshot)
+                    TryLogThreadPoolSnapshot();
+            }
 
             throw;
         }
@@ -178,10 +178,10 @@ public sealed class RequestLogMiddleware
                             else
                                 RequestLogMessages.RequestInfo(_log, method, path, dur, status, ip, user, ua);
                         }
-                    }
 
-                    if (_opts.LogThreadPoolSnapshot && warn)
-                        TryLogThreadPoolSnapshot();
+                        if (_opts.LogThreadPoolSnapshot && warn)
+                            TryLogThreadPoolSnapshot();
+                    }
                 }
             }
         }
@@ -378,6 +378,8 @@ public sealed class RequestLogMiddleware
 
             if (IPAddress.TryParse(inner, out IPAddress? v6) && v6.AddressFamily == AddressFamily.InterNetworkV6)
             {
+                if (v6.IsIPv4MappedToIPv6 && !HasCanonicalMappedIpv4Suffix(inner))
+                    return false;
                 normalizedIp = v6.IsIPv4MappedToIPv6 ? v6.MapToIPv4() : v6;
                 formatted = normalizedIp.ToString();
                 return true;
@@ -390,6 +392,8 @@ public sealed class RequestLogMiddleware
         if (IPAddress.TryParse(s, out IPAddress? direct))
         {
             if (direct.AddressFamily == AddressFamily.InterNetwork && !IsCanonicalIpv4(s))
+                return false;
+            if (direct.IsIPv4MappedToIPv6 && !HasCanonicalMappedIpv4Suffix(s))
                 return false;
 
             normalizedIp = direct.IsIPv4MappedToIPv6 ? direct.MapToIPv4() : direct;
@@ -406,7 +410,7 @@ public sealed class RequestLogMiddleware
             if (IPAddress.TryParse(host, out IPAddress? hostIp))
             {
                 bool okV4 = hostIp.AddressFamily == AddressFamily.InterNetwork && IsCanonicalIpv4(host);
-                bool okMapped = hostIp.IsIPv4MappedToIPv6;
+                bool okMapped = hostIp.IsIPv4MappedToIPv6 && HasCanonicalMappedIpv4Suffix(host);
                 if (okV4 || okMapped)
                 {
                     normalizedIp = hostIp.IsIPv4MappedToIPv6 ? hostIp.MapToIPv4() : hostIp;
@@ -414,67 +418,6 @@ public sealed class RequestLogMiddleware
                     return true;
                 }
             }
-        }
-
-        return false;
-    }
-
-    /// <summary>
-    /// Determines whether an IP address is globally routable per RFC 6890 / IANA special-purpose registries.
-    /// </summary>
-    internal static bool IsPublic(IPAddress ip)
-    {
-        if (ip.IsIPv4MappedToIPv6)
-            ip = ip.MapToIPv4();
-
-        if (IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any))
-            return false;
-
-        if (ip.AddressFamily == AddressFamily.InterNetwork)
-        {
-            Span<byte> b = stackalloc byte[4];
-            if (!ip.TryWriteBytes(b, out _))
-                return false;
-
-            if (b[0] == 0) return false;                                // 0.0.0.0/8 (this host)
-            if (b[0] == 10) return false;                               // 10.0.0.0/8 (RFC 1918)
-            if (b[0] == 100 && b[1] >= 64 && b[1] <= 127) return false; // 100.64.0.0/10 (CGNAT)
-            if (b[0] == 127) return false;                              // 127.0.0.0/8 (loopback)
-            if (b[0] == 169 && b[1] == 254) return false;               // 169.254.0.0/16 (link-local)
-            if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return false;  // 172.16.0.0/12 (RFC 1918)
-            if (b[0] == 192 && b[1] == 0 && b[2] == 0) return false;    // 192.0.0.0/24 (IETF protocol)
-            if (b[0] == 192 && b[1] == 0 && b[2] == 2) return false;    // 192.0.2.0/24 (TEST-NET-1)
-            if (b[0] == 192 && b[1] == 88 && b[2] == 99) return false;  // 192.88.99.0/24 (deprecated 6to4 relay)
-            if (b[0] == 192 && b[1] == 168) return false;               // 192.168.0.0/16 (RFC 1918)
-            if (b[0] == 198 && (b[1] == 18 || b[1] == 19)) return false; // 198.18.0.0/15 (benchmarking)
-            if (b[0] == 198 && b[1] == 51 && b[2] == 100) return false; // 198.51.100.0/24 (TEST-NET-2)
-            if (b[0] == 203 && b[1] == 0 && b[2] == 113) return false;  // 203.0.113.0/24 (TEST-NET-3)
-            if (b[0] >= 224) return false;                              // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
-            return true;
-        }
-
-        if (ip.AddressFamily == AddressFamily.InterNetworkV6)
-        {
-            Span<byte> v6 = stackalloc byte[16];
-            if (!ip.TryWriteBytes(v6, out _))
-                return false;
-
-            // Require IANA Global Unicast (2000::/3). Automatically excludes ::/96, ::ffff:0:0:0/96,
-            // 64:ff9b::/96, 64:ff9b:1::/48, 100::/64, fc00::/7, fe80::/10, fec0::/10, ff00::/8.
-            if ((v6[0] & 0xE0) != 0x20)
-                return false;
-
-            if (v6[0] == 0x20 && v6[1] == 0x01)
-            {
-                if (v6[2] == 0x00 && v6[3] == 0x00) return false; // 2001::/32 (Teredo)
-                if (v6[2] == 0x00 && v6[3] == 0x02 && v6[4] == 0x00 && v6[5] == 0x00) return false; // 2001:2::/48 (benchmarking)
-                if (v6[2] == 0x00 && (v6[3] & 0xF0) is 0x10 or 0x20) return false; // 2001:10::/28 & 2001:20::/28 (ORCHID/v2)
-                if (v6[2] == 0x0D && v6[3] == 0xB8) return false; // 2001:db8::/32 (documentation)
-            }
-
-            if (v6[0] == 0x20 && v6[1] == 0x02) return false;                           // 2002::/16 (6to4)
-            if (v6[0] == 0x3F && v6[1] == 0xFF && (v6[2] & 0xF0) == 0x00) return false; // 3fff::/20 (RFC 9637 doc)
-            return true;
         }
 
         return false;
@@ -557,10 +500,9 @@ public sealed class RequestLogMiddleware
         int cooldownMs = Math.Max(0, _opts.ThreadPoolSnapshotCooldownMs);
         if (cooldownMs > 0)
         {
-            long cooldownTicks = (long)(cooldownMs * (_timeProvider.TimestampFrequency / 1000.0));
             long now = _timeProvider.GetTimestamp();
             long last = Volatile.Read(ref _lastSnapshotTimestamp);
-            if (last != long.MinValue && now - last < cooldownTicks)
+            if (last != long.MinValue && _timeProvider.GetElapsedTime(last, now) < TimeSpan.FromMilliseconds(cooldownMs))
                 return;
 
             if (Interlocked.CompareExchange(ref _lastSnapshotTimestamp, now, last) != last)
@@ -676,13 +618,20 @@ public sealed class RequestLogMiddleware
         int totalLen = 0;
         for (int i = 0; i < sv.Count; i++)
         {
+            if (i > 0)
+            {
+                if (totalLen >= MaxForwardedHeaderLength)
+                    return false;
+                totalLen++;
+            }
+
             string? part = sv[i];
             if (part is not null)
+            {
+                if (part.Length > MaxForwardedHeaderLength - totalLen)
+                    return false;
                 totalLen += part.Length;
-            if (i > 0)
-                totalLen++;
-            if (totalLen > MaxForwardedHeaderLength)
-                return false;
+            }
         }
 
         string combined = sv.ToString();
@@ -793,6 +742,15 @@ public sealed class RequestLogMiddleware
 
         result = sb.ToString();
         return true;
+    }
+
+    private static bool HasCanonicalMappedIpv4Suffix(ReadOnlySpan<char> s)
+    {
+        int lastColon = s.LastIndexOf(':');
+        if (lastColon < 0)
+            return true;
+        ReadOnlySpan<char> tail = s[(lastColon + 1)..];
+        return tail.IndexOf('.') < 0 || IsCanonicalIpv4(tail);
     }
 
     private static bool IsCanonicalIpv4(ReadOnlySpan<char> s)

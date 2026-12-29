@@ -197,7 +197,7 @@ public sealed class UniversalRefresherTests
         Assert.True(inFlightCompleted);
         Assert.Contains(log.Entries, e => e.EventId.Id == 2304 && e.Message.Contains("backoff-test", StringComparison.Ordinal));
         Assert.Contains(log.Entries, e => e.EventId.Id == 2304 && e.Message.Contains("saturate-test", StringComparison.Ordinal));
-        Assert.Contains(log.Entries, e => e.EventId.Id == 2305 && e.Message.Contains("throwing-backoff", StringComparison.Ordinal));
+        Assert.Single(log.Entries, e => e.EventId.Id == 2305 && e.Message.Contains("throwing-backoff", StringComparison.Ordinal));
     }
 
     [Fact]

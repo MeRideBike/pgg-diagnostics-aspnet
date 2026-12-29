@@ -14,7 +14,7 @@ Three reliability and security flaws existed in pre-extraction prototypes and ea
 - Default `RequestLogOptions.TrustForwardedHeaders` to `false` (fail-closed). When `true`, require non-empty `TrustedProxies` (unless `AllowAnyProxy = true` is explicitly set) and reject whitespace-only entries with `FormatException`.
 - Restrict trusted proxy headers via `[Flags] ForwardedHeaderSources` (default: `XForwardedFor` only).
 - Walk `X-Forwarded-For` and RFC 7239 `Forwarded` **right-to-left** (quote-aware scanner, no regex), bounded by `ForwardLimit` (default `1`, max `32`), peeling only hops matching explicit `TrustedProxies` and failing closed on obfuscated/malformed tokens.
-- Parse `[ipv6]:port` vs canonical `ipv4:port` explicitly (rejecting zone IDs and octal forms), validate `IsPublic` against RFC 6890 / IANA global unicast, and sanitize control/Unicode bidi characters via shared `LogSanitizer`.
+- Parse `[ipv6]:port` vs canonical `ipv4:port` explicitly (rejecting zone IDs and octal forms, including inside IPv4-mapped IPv6 literals) without relying on `IsPublic` heuristics, and sanitize control/Unicode bidi characters via shared `LogSanitizer`.
 
 ## Consequences
 - Adds one lightweight idle OS thread per host when `AddThreadWatchdog()` is registered — negligible compared to guaranteed starvation detection.

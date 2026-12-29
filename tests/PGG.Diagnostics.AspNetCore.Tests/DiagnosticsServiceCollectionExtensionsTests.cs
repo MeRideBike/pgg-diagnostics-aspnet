@@ -60,10 +60,38 @@ public sealed class DiagnosticsServiceCollectionExtensionsTests
         Assert.Equal(250, sp.GetRequiredService<IOptions<RequestLogOptions>>().Value.SlowRequestMs);
     }
 
-    [Fact]
-    public void ConfigurationSectionOverloads_ReplaceArraysInsteadOfAppending()
+    private sealed class ReloadableConfigSource : IConfigurationSource
     {
-        var config = new ConfigurationBuilder()
+        public Dictionary<string, string?> Initial { get; } = [];
+        public ReloadableConfigProvider? Provider { get; private set; }
+        public IConfigurationProvider Build(IConfigurationBuilder builder) => Provider = new ReloadableConfigProvider(Initial);
+    }
+
+    private sealed class ReloadableConfigProvider(Dictionary<string, string?> initial) : ConfigurationProvider
+    {
+        public void SetAndReload(string key, string? value)
+        {
+            Data[key] = value;
+            OnReload();
+        }
+
+        public override void Load()
+        {
+            Data = new Dictionary<string, string?>(initial, StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
+    [Fact]
+    public void ConfigurationSectionOverloads_ReplaceArrays_IgnoreScalar_And_SupportLiveReload()
+    {
+        var reloadSource = new ReloadableConfigSource();
+        reloadSource.Initial["Fmt:AddBlankSpacerLine"] = "false";
+        reloadSource.Initial["Fmt:CategoryWhitelist:0"] = "My.Special";
+        reloadSource.Initial["Fmt:ForceMultilineCategories:0"] = "Boot";
+        reloadSource.Initial["Fmt:ForceMultilineSeparators:0"] = " | ";
+
+        IConfigurationRoot config = new ConfigurationBuilder()
+            .Add(reloadSource)
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
                 ["Req:SlowRequestMs"] = "300",
@@ -71,10 +99,7 @@ public sealed class DiagnosticsServiceCollectionExtensionsTests
                 ["Req:UserClaimTypes:0"] = "accountId",
                 ["Req:UserClaimTypes:1"] = "aid",
                 ["Req:TrustedProxies:0"] = "10.0.0.0/8",
-                ["Fmt:AddBlankSpacerLine"] = "false",
-                ["Fmt:CategoryWhitelist:0"] = "My.Special",
-                ["Fmt:ForceMultilineCategories:0"] = "Boot",
-                ["Fmt:ForceMultilineSeparators:0"] = " | ",
+                ["ScalarReq:ExcludedPaths"] = "/accidental-scalar",
             })
             .Build();
 
@@ -82,19 +107,32 @@ public sealed class DiagnosticsServiceCollectionExtensionsTests
         services.AddLogging(b => b.AddPggSpacerConsole(config.GetSection("Fmt")));
         services.AddPggRequestLogging(config.GetSection("Req"));
 
+        var scalarServices = new ServiceCollection();
+        scalarServices.AddPggRequestLogging(config.GetSection("ScalarReq"));
+
         using var sp = services.BuildServiceProvider();
+        using var scalarSp = scalarServices.BuildServiceProvider();
+
         RequestLogOptions req = sp.GetRequiredService<IOptions<RequestLogOptions>>().Value;
         Assert.Equal(300, req.SlowRequestMs);
         Assert.Equal(["/custom-health"], req.ExcludedPaths);
         Assert.Equal(["accountId", "aid"], req.UserClaimTypes);
         Assert.Equal(["10.0.0.0/8"], req.TrustedProxies);
 
-        SpacerConsoleFormatterOptions fmt = sp.GetRequiredService<IOptionsMonitor<SpacerConsoleFormatterOptions>>().CurrentValue;
-        Assert.False(fmt.AddBlankSpacerLine);
-        Assert.Equal(["My.Special"], fmt.CategoryWhitelist);
-        Assert.Equal(["Boot"], fmt.ForceMultilineCategories);
-        Assert.Equal([" | "], fmt.ForceMultilineSeparators);
+        // Accidental scalar string MUST NOT wipe default ExcludedPaths array.
+        RequestLogOptions scalarReq = scalarSp.GetRequiredService<IOptions<RequestLogOptions>>().Value;
+        Assert.Contains("/health", scalarReq.ExcludedPaths);
+
+        IOptionsMonitor<SpacerConsoleFormatterOptions> fmtMonitor = sp.GetRequiredService<IOptionsMonitor<SpacerConsoleFormatterOptions>>();
+        Assert.False(fmtMonitor.CurrentValue.AddBlankSpacerLine);
+        Assert.Equal(["My.Special"], fmtMonitor.CurrentValue.CategoryWhitelist);
+        Assert.Equal(["Boot"], fmtMonitor.CurrentValue.ForceMultilineCategories);
+        Assert.Equal([" | "], fmtMonitor.CurrentValue.ForceMultilineSeparators);
         Assert.Contains(sp.GetServices<ConsoleFormatter>(), f => f is SpacerConsoleFormatter);
+
+        // Live reload via IConfigurationRoot propagates through ConfigurationChangeTokenSource.
+        reloadSource.Provider!.SetAndReload("Fmt:AddBlankSpacerLine", "true");
+        Assert.True(fmtMonitor.CurrentValue.AddBlankSpacerLine);
     }
 
     [Fact]

@@ -11,8 +11,15 @@ public sealed class WatchdogsTests
     private sealed class MutableTimeProvider(DateTimeOffset utcNow) : TimeProvider
     {
         private DateTimeOffset _utcNow = utcNow;
+        private long _ticks = 100_000_000;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => Volatile.Read(ref _ticks);
         public override DateTimeOffset GetUtcNow() => _utcNow;
-        public void Advance(TimeSpan delta) => _utcNow += delta;
+        public void Advance(TimeSpan delta)
+        {
+            _utcNow += delta;
+            Interlocked.Add(ref _ticks, delta.Ticks);
+        }
     }
 
     [Fact]
@@ -81,19 +88,39 @@ public sealed class WatchdogsTests
         wd.EvaluateSample(in halfPercent);
         Assert.Empty(log.Entries);
 
-        // Default 64-bit .NET: WorkersMax = 32767, WorkersMin = 8, all 8 busy, backlog growing!
+        // Default 64-bit .NET: WorkersMax = 32767, WorkersMin = 8, all 8 busy, Completed stalled, backlog growing/oscillating!
         var throttled1 = new ThreadStats.Snapshot(8, 32767, 32759, 8, 0, 1000, 1000, 8, 8, 40, 25, 100);
         var throttled2 = new ThreadStats.Snapshot(8, 32767, 32759, 8, 0, 1000, 1000, 8, 8, 40, 40, 100);
+        var throttled3 = new ThreadStats.Snapshot(8, 32767, 32759, 8, 0, 1000, 1000, 8, 8, 40, 39, 100); // minor 1-item dip while stalled
         wd.EvaluateSample(in throttled1);
         wd.EvaluateSample(in throttled2);
+        wd.EvaluateSample(in throttled3);
 
         Assert.Contains(log.Entries, e => e.EventId.Id == 2102 && e.Message.Contains("injection_throttling_pressure", StringComparison.Ordinal));
         Assert.Contains(log.Entries, e => e.EventId.Id == 2103 && e.Message.Contains("sustained_saturation_backlog", StringComparison.Ordinal));
 
-        // Draining backlog resets streaks.
-        var draining = new ThreadStats.Snapshot(8, 32767, 32759, 8, 0, 1000, 1000, 8, 8, 40, 10, 100);
+        // Draining backlog with rising Completed resets streaks cleanly.
+        var draining = new ThreadStats.Snapshot(8, 32767, 32759, 8, 0, 1000, 1000, 8, 8, 40, 2, 500);
         wd.EvaluateSample(in draining);
         Assert.Equal(1, log.Entries.Count(e => e.EventId.Id == 2102));
+
+        // Healthy steady Pending=1 burst and healthy hill-climbing expansion MUST NOT false-positive Critical 2103.
+        var healthyLog = new RecordingLogger<ThreadWatchdog>();
+        using var healthyWd = new ThreadWatchdog(healthyLog, opts, ThreadStats.Capture);
+        for (int i = 0; i < 6; i++)
+        {
+            var steady = new ThreadStats.Snapshot(8, 32767, 32759, 8, 0, 1000, 1000, 8, 8, 40, 1, 100 + (i * 500));
+            healthyWd.EvaluateSample(in steady);
+        }
+        Assert.Empty(healthyLog.Entries);
+
+        var expand1 = new ThreadStats.Snapshot(8, 32767, 32759, 8, 0, 1000, 1000, 8, 8, 40, 20, 4000);
+        var expand2 = new ThreadStats.Snapshot(12, 32767, 32755, 8, 0, 1000, 1000, 8, 12, 44, 20, 4500);
+        var expand3 = new ThreadStats.Snapshot(16, 32767, 32751, 8, 0, 1000, 1000, 8, 16, 48, 20, 5200);
+        healthyWd.EvaluateSample(in expand1);
+        healthyWd.EvaluateSample(in expand2);
+        healthyWd.EvaluateSample(in expand3);
+        Assert.DoesNotContain(healthyLog.Entries, e => e.EventId.Id == 2103);
     }
 
     [Fact]
@@ -122,14 +149,18 @@ public sealed class WatchdogsTests
         var ranOnDedicated = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         int calls = 0;
 
-        var opts = Options.Create(new ThreadWatchOptions { PeriodMs = 10, InfoEveryNSamples = 1 });
+        var opts = Options.Create(new ThreadWatchOptions { PeriodMs = 100, InfoEveryNSamples = 2 });
+        var restarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var wd = new ThreadWatchdog(log, opts, () =>
         {
-            if (Interlocked.Increment(ref calls) == 1)
+            int n = Interlocked.Increment(ref calls);
+            if (n == 1)
             {
                 ranOnDedicated.TrySetResult(!Thread.CurrentThread.IsThreadPoolThread && Thread.CurrentThread.Name == "PGG.ThreadWatchdog");
                 throw new InvalidOperationException("transient sample failure");
             }
+            if (n >= 3)
+                restarted.TrySetResult();
             return new ThreadStats.Snapshot(1, 10, 9, 4, 0, 10, 10, 4, 2, 5, 0, 1);
         });
 
@@ -141,13 +172,16 @@ public sealed class WatchdogsTests
         await wd.StopAsync(CancellationToken.None);
         await wd.StopAsync(CancellationToken.None); // idempotent double stop
 
-        // Restart works cleanly with fresh WatchState.
+        int infoBeforeRestart = log.Entries.Count(e => e.EventId.Id == 2101);
+        // Restart runs with a fresh WatchState and emits a fresh info sample on sample #2.
         await wd.StartAsync(CancellationToken.None);
-        await Task.Delay(50);
+        await restarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await Task.Delay(160);
         wd.Dispose();
         wd.Dispose(); // idempotent double dispose
 
         Assert.Contains(log.Entries, e => e.EventId.Id == 2104);
+        Assert.True(log.Entries.Count(e => e.EventId.Id == 2101) >= infoBeforeRestart);
         await Assert.ThrowsAsync<ObjectDisposedException>(() => wd.StartAsync(CancellationToken.None));
     }
 

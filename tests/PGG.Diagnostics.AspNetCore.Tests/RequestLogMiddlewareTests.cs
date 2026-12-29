@@ -182,6 +182,23 @@ public sealed class RequestLogMiddlewareTests
         string hugeXff = string.Join(", ", Enumerable.Repeat("10.0.0.1", 600));
         Assert.Null(RequestLogMiddleware.PickClientFromXff(hugeXff, 5, _ => true));
 
+        // Exercise TryReadBoundedHeader via GetClientIp for both > 2048 combined bytes and > 32 header lines.
+        var mw = CreateMiddleware(_ => Task.CompletedTask, new RecordingLogger<RequestLogMiddleware>(), new RequestLogOptions
+        {
+            TrustForwardedHeaders = true,
+            TrustedProxies = ["10.0.0.1"],
+        });
+
+        var tooLargeCtx = new DefaultHttpContext();
+        tooLargeCtx.Connection.RemoteIpAddress = IPAddress.Parse("10.0.0.1");
+        tooLargeCtx.Request.Headers["X-Forwarded-For"] = hugeXff;
+        Assert.Equal("10.0.0.1", mw.GetClientIp(tooLargeCtx));
+
+        var tooManyValuesCtx = new DefaultHttpContext();
+        tooManyValuesCtx.Connection.RemoteIpAddress = IPAddress.Parse("10.0.0.1");
+        tooManyValuesCtx.Request.Headers["X-Forwarded-For"] = new Microsoft.Extensions.Primitives.StringValues(Enumerable.Repeat("8.8.8.8", 33).ToArray());
+        Assert.Equal("10.0.0.1", mw.GetClientIp(tooManyValuesCtx));
+
         string tooManyHops = string.Join(", ", Enumerable.Repeat("10.0.0.1", 40));
         // Bounded by forwardLimit = 5: stops at the 5th trusted hop without scanning all 40 entries.
         int trustedChecks = 0;
@@ -210,6 +227,9 @@ public sealed class RequestLogMiddlewareTests
     [InlineData("::1", "::1")]
     [InlineData("fe80::1%eth0", null)]
     [InlineData("010.0.0.1", null)]
+    [InlineData("::ffff:010.0.0.1", null)]
+    [InlineData("[::ffff:010.0.0.1]", null)]
+    [InlineData("::ffff:010.0.0.1:8080", null)]
     [InlineData("127.1", null)]
     [InlineData("16843009", null)]
     [InlineData("not-an-ip", null)]
@@ -225,56 +245,6 @@ public sealed class RequestLogMiddlewareTests
     public void TryNormalizeIp_RejectsOverlongStrings()
     {
         Assert.Null(RequestLogMiddleware.TryNormalizeIp(new string('1', 129)));
-    }
-
-    [Theory]
-    [InlineData("10.0.0.1", false)]
-    [InlineData("172.15.255.255", true)]
-    [InlineData("172.16.0.1", false)]
-    [InlineData("172.31.255.255", false)]
-    [InlineData("172.32.0.1", true)]
-    [InlineData("192.0.0.1", false)]
-    [InlineData("192.0.2.1", false)]
-    [InlineData("192.88.99.1", false)]
-    [InlineData("192.168.1.10", false)]
-    [InlineData("169.254.1.1", false)]
-    [InlineData("100.63.255.255", true)]
-    [InlineData("100.64.0.1", false)]
-    [InlineData("100.127.255.255", false)]
-    [InlineData("100.128.0.1", true)]
-    [InlineData("127.0.0.1", false)]
-    [InlineData("0.1.2.3", false)]
-    [InlineData("198.18.0.1", false)]
-    [InlineData("198.51.100.1", false)]
-    [InlineData("203.0.113.1", false)]
-    [InlineData("223.255.255.254", true)]
-    [InlineData("224.0.0.1", false)]
-    [InlineData("240.0.0.1", false)]
-    [InlineData("::1", false)]
-    [InlineData("::", false)]
-    [InlineData("64:ff9b::1", false)]
-    [InlineData("100::1", false)]
-    [InlineData("2001::1", false)]
-    [InlineData("2001:2::1", false)]
-    [InlineData("2001:10::1", false)]
-    [InlineData("2001:20::1", false)]
-    [InlineData("2001:db8::1", false)]
-    [InlineData("2002::1", false)]
-    [InlineData("3fff::1", false)]
-    [InlineData("fc00::1", false)]
-    [InlineData("fd12:3456::1", false)]
-    [InlineData("fe80::1", false)]
-    [InlineData("fec0::1", false)]
-    [InlineData("ff02::1", false)]
-    [InlineData("::ffff:10.0.0.1", false)]
-    [InlineData("8.8.8.8", true)]
-    [InlineData("1.1.1.1", true)]
-    [InlineData("93.184.216.34", true)]
-    [InlineData("2606:2800:220:1:248:1893:25c8:1946", true)]
-    [InlineData("::ffff:8.8.8.8", true)]
-    public void IsPublic_ClassifiesRfc6890RangesAccurately(string ipText, bool expected)
-    {
-        Assert.Equal(expected, RequestLogMiddleware.IsPublic(IPAddress.Parse(ipText)));
     }
 
     [Theory]
@@ -492,6 +462,42 @@ public sealed class RequestLogMiddlewareTests
         }, logNoSlow, new RequestLogOptions { PrettyRequests = true, SlowRequestMs = 0, LogThreadPoolSnapshot = false }, timeProvider: tp);
         await mwNoSlow.InvokeAsync(new DefaultHttpContext());
         Assert.Single(logNoSlow.Entries, e => e.EventId.Id == 1011 && e.Level == LogLevel.Information);
+    }
+
+    private sealed class InfoOnlyLogger : ILogger<RequestLogMiddleware>
+    {
+        public List<EventId> Events { get; } = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => logLevel == LogLevel.Information;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (IsEnabled(logLevel))
+                Events.Add(eventId);
+        }
+    }
+
+    [Fact]
+    public async Task OrphanedSnapshot_NotEmitted_WhenParentErrorOrWarningDisabled()
+    {
+        var infoOnly = new InfoOnlyLogger();
+        int snapCalls = 0;
+        var mwErr = new RequestLogMiddleware(
+            _ => throw new InvalidOperationException("boom"),
+            infoOnly,
+            Options.Create(new RequestLogOptions { LogThreadPoolSnapshot = true }),
+            () => { Interlocked.Increment(ref snapCalls); return FakeSnap; });
+        await Assert.ThrowsAsync<InvalidOperationException>(() => mwErr.InvokeAsync(new DefaultHttpContext()));
+        Assert.Equal(0, snapCalls);
+        Assert.Empty(infoOnly.Events);
+
+        var mwWarn = new RequestLogMiddleware(
+            ctx => { ctx.Response.StatusCode = 500; return Task.CompletedTask; },
+            infoOnly,
+            Options.Create(new RequestLogOptions { LogThreadPoolSnapshot = true }),
+            () => { Interlocked.Increment(ref snapCalls); return FakeSnap; });
+        await mwWarn.InvokeAsync(new DefaultHttpContext());
+        Assert.Equal(0, snapCalls);
+        Assert.Empty(infoOnly.Events);
     }
 
     [Fact]

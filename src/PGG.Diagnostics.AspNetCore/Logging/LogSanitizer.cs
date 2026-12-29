@@ -28,6 +28,9 @@ internal static class LogSanitizer
             return string.Empty;
 
         int len = SafeTruncateLength(input, maxLength);
+        if (len == 0)
+            return string.Empty;
+
         bool needsClean = len != input.Length;
         if (!needsClean)
         {

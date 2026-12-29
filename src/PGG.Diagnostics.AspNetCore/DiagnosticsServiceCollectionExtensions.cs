@@ -203,6 +203,10 @@ public static class DiagnosticsServiceCollectionExtensions
                 items.Add(item.Value);
         }
 
+        // Ignore accidental scalar string values (e.g., "ExcludedPaths": "/custom" or empty env var) rather than wiping defaults.
+        if (items.Count == 0 && child.Value is not null)
+            return;
+
         assign(items.ToArray());
     }
 }

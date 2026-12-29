@@ -6,7 +6,7 @@
   - `AddPggSpacerConsole(Action<...>)` is AOT/trim-safe, overrides `Logging:Console:FormatterName` to `"spacer"`, and does **not** bind `appsettings.json` automatically.
   - `AddPggSpacerConsole(IConfigurationSection)` (reflection-annotated) binds the section and registers a change token source for live reload.
 - **Startup snapshot (`IOptions`):** `RequestLogOptions`, `ThreadWatchOptions`, `MemoryWatchOptions`, and `UniversalRefresherOptions` are read at startup; changing them requires a host restart.
-- **Array replacement behavior:** Both `AddPggSpacerConsole(IConfigurationSection)` and `AddPggRequestLogging(IConfigurationSection)` **replace** default string arrays when a non-empty array key is present in the section (preventing `ConfigurationBinder`'s default append trap). Because the JSON configuration provider omits empty arrays (`[]`), use the `Action<T>` delegate overload to clear a default array to empty.
+- **Array replacement behavior:** Both `AddPggSpacerConsole(IConfigurationSection)` and `AddPggRequestLogging(IConfigurationSection)` **replace** default string arrays when a non-empty array key is present in the section (preventing `ConfigurationBinder`'s default append trap; accidental scalar string values such as `"ExcludedPaths": "/custom"` or empty env vars are ignored rather than clearing defaults). Because the JSON configuration provider omits empty arrays (`[]`), use the `Action<T>` delegate overload to clear a default array to empty.
 
 ## `SpacerConsoleFormatterOptions`
 | Property | Default | Notes |
@@ -36,7 +36,7 @@
 | `LogThreadPoolSnapshot` | `true` | Appends `EventId 1004` snapshot on slow, 4xx/5xx, or unhandled-exception requests (when `Information` is enabled) |
 | `ThreadPoolSnapshotCooldownMs` | `1000` | Minimum interval between `EventId 1004` captures (`<= 0` disables cooldown) |
 | `TrustForwardedHeaders` | **`false`** | **Fail-closed.** When `true`, requires non-empty `TrustedProxies` unless `AllowAnyProxy = true` (throws `InvalidOperationException` otherwise) |
-| `ForwardedHeaders` | `XForwardedFor` | Flags allowlist (`None`, `XForwardedFor`, `Forwarded`, `XRealIp`, `CfConnectingIp`). Only configured headers are honored |
+| `ForwardedHeaders` | `XForwardedFor` | Flags allowlist (`None`, `XForwardedFor`, `Forwarded`, `XRealIp`, `CfConnectingIp`). Only configured headers are honored (if multiple flags are set, a present header that fails validation/size bounds falls through to the next enabled source) |
 | `ForwardLimit` | `1` | Max proxy hops peeled right-to-left from `X-Forwarded-For` / `Forwarded` (clamped `1..32`) |
 | `AllowAnyProxy` | `false` | Explicit escape hatch allowing `TrustForwardedHeaders = true` with empty `TrustedProxies`. Does **not** peel interior hops beyond rightmost entry |
 | `TrustedProxies` | `[]` | Proxy IPs/CIDRs (e.g. `"10.0.0.0/8"`, `"127.0.0.1"`). Whitespace-only or invalid entries throw `FormatException`; IPv4-mapped IPv6 CIDRs with prefix `>= 96` are normalized to IPv4 |
@@ -49,8 +49,8 @@
 |---|---|---|
 | `PeriodMs` | `2000` | Clamped to `>= 100` ms |
 | `WarnAvailPercent` | `10` | Clamped to `0..100`; exact cross-multiplication check against `WorkersMax` (requires `Pending > 0`) |
-| `WarnConsecutive` | `3` | Clamped to `>= 1`; fires `2102` on `WorkersMax` low-avail, `WorkersMin` injection-throttling pressure, or `WorkersAvail == 0` |
-| `CritConsecutive` | `6` | Clamped to `>= 1`; fires `2103` on `WorkersAvail == 0` or sustained `WorkersMin` saturation backlog |
+| `WarnConsecutive` | `3` | Clamped to `>= 1`; fires `2102` on `WorkersMax` low-avail, `WorkersMin` injection-throttling pressure (backlog `>= WorkersMin` with stalled `Completed`, non-growing `ThreadPoolThreads`, or rising `Pending`), or `WorkersAvail == 0` |
+| `CritConsecutive` | `6` | Clamped to `>= 1`; fires `2103` on `WorkersAvail == 0` or sustained `WorkersMin` saturation backlog (avoids `Critical` false positives on healthy steady `Pending = 1` or actively expanding pools) |
 | `InfoEveryNSamples` | `15` | `<= 0` disables periodic `EventId 2101` snapshots |
 
 ## `MemoryWatchOptions`

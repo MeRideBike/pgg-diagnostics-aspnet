@@ -16,8 +16,8 @@ public sealed class MemoryWatchdog : BackgroundService
     private readonly Func<MemorySnapshot> _capture;
     private readonly TimeProvider _timeProvider;
 
-    private DateTimeOffset _lastRssWarnUtc = DateTimeOffset.MinValue;
-    private DateTimeOffset _lastHeapWarnUtc = DateTimeOffset.MinValue;
+    private long _lastRssWarnTs = long.MinValue;
+    private long _lastHeapWarnTs = long.MinValue;
 
     internal readonly record struct MemorySnapshot(
         double RssMb,
@@ -105,20 +105,20 @@ public sealed class MemoryWatchdog : BackgroundService
     {
         MemoryWatchMessages.SampleInfo(_log, s.RssMb, s.PrivMb, s.HeapMb, s.Threads, s.Gc0, s.Gc1, s.Gc2);
 
-        DateTimeOffset now = _timeProvider.GetUtcNow();
+        long nowTs = _timeProvider.GetTimestamp();
         TimeSpan cooldown = _opts.WarnCooldown;
 
         if (_opts.WarnRssMb > 0 && s.RssMb >= _opts.WarnRssMb &&
-            (cooldown == TimeSpan.Zero || now - _lastRssWarnUtc >= cooldown))
+            (cooldown == TimeSpan.Zero || _lastRssWarnTs == long.MinValue || _timeProvider.GetElapsedTime(_lastRssWarnTs, nowTs) >= cooldown))
         {
-            _lastRssWarnUtc = now;
+            _lastRssWarnTs = nowTs;
             MemoryWatchMessages.HighRssWarning(_log, s.RssMb, _opts.WarnRssMb, s.PrivMb);
         }
 
         if (_opts.WarnHeapMb > 0 && s.HeapMb >= _opts.WarnHeapMb &&
-            (cooldown == TimeSpan.Zero || now - _lastHeapWarnUtc >= cooldown))
+            (cooldown == TimeSpan.Zero || _lastHeapWarnTs == long.MinValue || _timeProvider.GetElapsedTime(_lastHeapWarnTs, nowTs) >= cooldown))
         {
-            _lastHeapWarnUtc = now;
+            _lastHeapWarnTs = nowTs;
             MemoryWatchMessages.HighHeapWarning(_log, s.HeapMb, _opts.WarnHeapMb, s.Gc2);
         }
     }

@@ -33,14 +33,14 @@ This library emits `ILogger` events only. It does **not** register `System.Diagn
 ## Recommended Middleware Ordering
 ```text
 UseForwardedHeaders()        # Preferred single proxy-header authority when available
-  -> UseExceptionHandler()   # Note: rewrites exceptions into 500 (logs 1002 instead of 1003)
+  -> UseExceptionHandler()   # Catches rethrown exceptions after RequestLogMiddleware logs 1003
   -> correlation scope       # Adds corrId/accountId scopes to all request logs (1001-1012)
   -> UsePggRequestLogging()  # Keep TrustForwardedHeaders = false when UseForwardedHeaders() is active
   -> UseCors()
   -> UseAuthentication()
   -> UseAuthorization()
 ```
-- Placing `UsePggRequestLogging()` before `UseExceptionHandler()` logs unhandled exceptions as `1003` Error (with stack trace); placing it after logs the rewritten 500 response as `1002` Warning.
+- Placing `UsePggRequestLogging()` after (inside) `UseExceptionHandler()` logs unhandled exceptions as `1003` Error (with stack trace) before `UseExceptionHandler()` writes the 500 response; placing it before (outside) logs the rewritten 500 response as `1002` Warning (no exception).
 - Placing `UsePggRequestLogging()` before `UseAuthentication()` still reads `context.User` in `finally`/`catch` for authenticated downstream requests, and also captures `401` rejections (logging `"anon"` if auth short-circuits earlier).
 
 ## Deployment & Proxy Checklist

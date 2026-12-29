@@ -30,6 +30,9 @@ public sealed class ThreadWatchdog : IHostedService, IDisposable
         public int CritStreak;
         public long SampleIndex;
         public long PrevPending;
+        public long PrevCompleted;
+        public int PrevThreadPoolThreads;
+        public bool HasPrev;
     }
 
     private readonly WatchState _testState = new();
@@ -214,10 +217,14 @@ public sealed class ThreadWatchdog : IHostedService, IDisposable
         bool lowAvailMax = s.WorkersMax > 0
             ? (long)s.WorkersAvail * 100L <= (long)warnPct * s.WorkersMax
             : s.Pending > 0;
-        bool injectionPressure = s.WorkersMin > 0
-            && s.WorkersUsed >= s.WorkersMin
-            && s.Pending > 0
-            && s.Pending >= state.PrevPending;
+
+        int minBacklog = Math.Max(s.WorkersMin, 1);
+        bool atMinWorkers = s.WorkersMin > 0 && s.WorkersUsed >= s.WorkersMin && s.Pending >= minBacklog;
+        bool stalledOrGrowing = state.HasPrev && (
+            s.Completed <= state.PrevCompleted ||
+            s.ThreadPoolThreads <= state.PrevThreadPoolThreads ||
+            s.Pending > state.PrevPending);
+        bool injectionPressure = atMinWorkers && stalledOrGrowing;
 
         if ((lowAvailMax || injectionPressure || workersExhausted) && s.Pending > 0)
         {
@@ -238,11 +245,14 @@ public sealed class ThreadWatchdog : IHostedService, IDisposable
             state.LowAvailStreak = 0;
         }
 
+        // Avoid Critical false positives on healthy steady Pending=1 bursts or active ThreadPool hill-climbing expansion.
         bool severeSaturation = s.WorkersMin > 0
             && s.ThreadPoolThreads >= s.WorkersMin
             && s.WorkersUsed >= s.ThreadPoolThreads
-            && s.Pending > 0
-            && s.Pending >= state.PrevPending;
+            && s.Pending >= minBacklog
+            && state.HasPrev
+            && (s.Completed <= state.PrevCompleted
+                || (s.ThreadPoolThreads <= state.PrevThreadPoolThreads && s.Pending >= Math.Max(s.WorkersMin * 2, 1)));
 
         if (workersExhausted || severeSaturation)
         {
@@ -260,6 +270,9 @@ public sealed class ThreadWatchdog : IHostedService, IDisposable
         }
 
         state.PrevPending = s.Pending;
+        state.PrevCompleted = s.Completed;
+        state.PrevThreadPoolThreads = s.ThreadPoolThreads;
+        state.HasPrev = true;
     }
 
     private void RunLoop(TaskCompletionSource exited, WatchState state, CancellationToken ct)

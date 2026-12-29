@@ -146,10 +146,11 @@ public sealed class UniversalRefresher : BackgroundService
                         continue;
                     }
 
-                    DateTimeOffset? maybeBackoff = await inFlight.ConfigureAwait(false);
+                    Task<DateTimeOffset?> completed = inFlight;
+                    inFlight = null;
+                    DateTimeOffset? maybeBackoff = await completed.ConfigureAwait(false);
                     if (maybeBackoff.HasValue)
                         backoffUntil = maybeBackoff.Value;
-                    inFlight = null;
                 }
 
                 if (_timeProvider.GetUtcNow() < backoffUntil)
